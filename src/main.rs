@@ -1,15 +1,18 @@
+mod bulk_sync;
 mod consensus;
 mod core;
 mod metrics;
 mod uptime;
 
+use std::num::NonZero;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::bulk_sync::{BulkSyncConfig, CatchUp, RetryPolicy};
 use crate::core::{
     BlobSource, DbBlobSource, FinishCondition, RandomReadConfig, ReadingLoopConfig, ResultEvent,
-    Stats, consensus_read_once, da_read_once, run_random_read_loop, run_reading_loop,
-    run_stats_collector, run_submission_loop,
+    Stats, consensus_read_once, da_read_once, run_bulk_sync_reading_loop, run_random_read_loop,
+    run_reading_loop, run_stats_collector, run_submission_loop,
 };
 use crate::uptime::Tracker;
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
@@ -133,6 +136,9 @@ struct SubmitAndReadArgs {
 
     #[command(flatten)]
     random_reads: RandomReadArgs,
+
+    #[command(flatten)]
+    bulk_sync: BulkSyncArgs,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -165,6 +171,9 @@ struct SyncAndReadArgs {
 
     #[command(flatten)]
     random_reads: RandomReadArgs,
+
+    #[command(flatten)]
+    bulk_sync: BulkSyncArgs,
 }
 
 /// Opt-in random historical / archival read loops that run concurrently
@@ -211,6 +220,92 @@ struct RandomReadArgs {
     /// Max concurrent in-flight reads (applies to both loops).
     #[arg(long, default_value_t = 16)]
     random_read_max_in_flight: usize,
+}
+
+/// Opt-in bulk-sync read mode. Replaces the sequential tip reader with one that
+/// reads like a Sovereign SDK full node (such as Relay) syncing through
+/// da-proxy: concurrent rounds of block reads, a per-request timeout with
+/// retries on the same client, and a scheduled catch-up from behind the tip.
+/// Off by default, so omitting `--bulk-sync` keeps the original behavior.
+#[derive(ClapArgs, Debug)]
+struct BulkSyncArgs {
+    /// Read blocks like a Sovereign SDK full node instead of one at a time.
+    #[arg(long)]
+    bulk_sync: bool,
+
+    /// Blocks fetched concurrently per round. Each block read is one header
+    /// and two namespace-data requests.
+    #[arg(long, default_value_t = 43, value_parser = clap::value_parser!(u64).range(1..=1024))]
+    bulk_size: u64,
+
+    /// Timeout for one block-read attempt, in milliseconds. Also sets the
+    /// adapter's per-request client timeout (rounded up to whole seconds).
+    #[arg(long, default_value_t = 5_000, value_parser = clap::value_parser!(u64).range(1..))]
+    read_timeout_ms: u64,
+
+    /// Retries on the same client after a failed or timed-out attempt, before
+    /// the block read counts as failed and the next round starts again from it.
+    #[arg(long, default_value_t = 10)]
+    read_max_retries: u32,
+
+    /// Fetched blocks buffered ahead of verification. Defaults to twice
+    /// --bulk-size; never less than --bulk-size.
+    #[arg(long)]
+    prefetch_capacity: Option<usize>,
+
+    /// Every this many seconds, move back to --catch-up-depth blocks behind the
+    /// tip and read forward again, like a backup node that starts up. 0 turns
+    /// catch-up off.
+    #[arg(long, default_value_t = 600)]
+    catch_up_every_secs: u64,
+
+    /// Blocks behind the tip (including the tip) to read again on each catch-up.
+    #[arg(long, default_value_t = 13, value_parser = clap::value_parser!(u64).range(1..))]
+    catch_up_depth: u64,
+}
+
+/// Pause between retries of a failed bulk-sync block read.
+const BULK_SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// How often the bulk-sync reader polls the head while it is at the tip.
+const BULK_SYNC_TIP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+impl BulkSyncArgs {
+    fn to_config(&self, start_height: Option<u64>, finish: FinishCondition) -> BulkSyncConfig {
+        let bulk_size = self.bulk_size as usize;
+        BulkSyncConfig {
+            start_height,
+            finish,
+            bulk_size,
+            prefetch_capacity: self
+                .prefetch_capacity
+                .unwrap_or(bulk_size * 2)
+                .max(bulk_size),
+            retry: RetryPolicy {
+                timeout: Duration::from_millis(self.read_timeout_ms),
+                max_retries: self.read_max_retries,
+                backoff: BULK_SYNC_RETRY_BACKOFF,
+            },
+            catch_up: (self.catch_up_every_secs > 0).then(|| CatchUp {
+                every: Duration::from_secs(self.catch_up_every_secs),
+                depth: self.catch_up_depth,
+            }),
+            tip_poll_interval: BULK_SYNC_TIP_POLL_INTERVAL,
+        }
+    }
+
+    /// Apply the per-request timeout to the adapter's client, so each RPC is
+    /// cut off at --read-timeout-ms as Relay's are (default 5s).
+    fn apply_to(&self, celestia_config: &mut CelestiaConfig) {
+        if self.bulk_sync {
+            celestia_config.api_request_timeout_secs =
+                api_request_timeout_secs(self.read_timeout_ms);
+        }
+    }
+}
+
+/// The adapter's client timeout has whole-second granularity: round up.
+fn api_request_timeout_secs(read_timeout_ms: u64) -> NonZero<u64> {
+    NonZero::new(read_timeout_ms.div_ceil(1_000).max(1)).expect("max(1) is non-zero")
 }
 
 fn validate_namespace(s: &str) -> Result<String, String> {
@@ -387,6 +482,7 @@ async fn run_submit_and_read(
     if let Some(chunk_size) = args.compression_chunk_size {
         celestia_config.compression_chunk_size = chunk_size;
     }
+    args.bulk_sync.apply_to(&mut celestia_config);
 
     let params = build_rollup_params(&args.namespace);
 
@@ -451,16 +547,27 @@ async fn run_submit_and_read(
         shutdown_controller.clone(),
     ));
     let verifier = CelestiaVerifier::new(params);
-    let reading_handle = tokio::spawn(run_reading_loop(
-        celestia_service,
-        ReadingLoopConfig {
-            start_height: None,
-            finish: FinishCondition::AfterInstant(finish_time),
-        },
-        shutdown_controller.clone(),
-        result_tx.clone(),
-        verifier,
-    ));
+    let finish = FinishCondition::AfterInstant(finish_time);
+    let reading_handle = if args.bulk_sync.bulk_sync {
+        tokio::spawn(run_bulk_sync_reading_loop(
+            celestia_service,
+            args.bulk_sync.to_config(None, finish),
+            shutdown_controller.clone(),
+            result_tx.clone(),
+            verifier,
+        ))
+    } else {
+        tokio::spawn(run_reading_loop(
+            celestia_service,
+            ReadingLoopConfig {
+                start_height: None,
+                finish,
+            },
+            shutdown_controller.clone(),
+            result_tx.clone(),
+            verifier,
+        ))
+    };
 
     // Drop the original sender so the stats channel closes once every loop's
     // cloned sender is dropped.
@@ -495,6 +602,7 @@ async fn run_sync_and_read(
 
     let mut celestia_config = CelestiaConfig::minimal(args.rpc_endpoint);
     celestia_config.rpc_auth_token = args.rpc_token;
+    args.bulk_sync.apply_to(&mut celestia_config);
     let params = build_rollup_params(&args.namespace);
 
     let celestia_service =
@@ -532,16 +640,26 @@ async fn run_sync_and_read(
     .await;
 
     let verifier = CelestiaVerifier::new(params);
-    let reading_handle = tokio::spawn(run_reading_loop(
-        celestia_service,
-        ReadingLoopConfig {
-            start_height: Some(args.from_height),
-            finish,
-        },
-        shutdown_controller.clone(),
-        result_tx.clone(),
-        verifier,
-    ));
+    let reading_handle = if args.bulk_sync.bulk_sync {
+        tokio::spawn(run_bulk_sync_reading_loop(
+            celestia_service,
+            args.bulk_sync.to_config(Some(args.from_height), finish),
+            shutdown_controller.clone(),
+            result_tx.clone(),
+            verifier,
+        ))
+    } else {
+        tokio::spawn(run_reading_loop(
+            celestia_service,
+            ReadingLoopConfig {
+                start_height: Some(args.from_height),
+                finish,
+            },
+            shutdown_controller.clone(),
+            result_tx.clone(),
+            verifier,
+        ))
+    };
 
     // Drop the original sender so the stats channel closes once every loop's
     // cloned sender is dropped.
@@ -758,6 +876,13 @@ fn print_read_stats(stats: &Stats) {
         stats.block_read_error
     );
     tracing::info!("Blobs read: {}", stats.blobs_read);
+    if stats.read_retries > 0 || stats.read_timeouts > 0 {
+        tracing::info!(
+            "Bulk-sync read retries: {}, timed-out attempts: {}",
+            stats.read_retries,
+            stats.read_timeouts
+        );
+    }
 }
 
 fn print_submit_report(stats: &Stats, elapsed: Duration) {
@@ -822,8 +947,10 @@ fn print_da_archival_read_stats(stats: &Stats) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, CompressionArg, mnemonic_to_hex};
+    use super::{Cli, Commands, CompressionArg, api_request_timeout_secs, mnemonic_to_hex};
+    use crate::core::FinishCondition;
     use clap::Parser;
+    use std::time::Duration;
 
     const TEST_MNEMONIC_12: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -1040,5 +1167,121 @@ mod tests {
             panic!("expected sync-and-read command");
         };
         assert_eq!(args.rpc_token.as_deref(), Some("rpc-secret"));
+    }
+
+    fn sync_and_read_args(extra: &[&str]) -> super::SyncAndReadArgs {
+        let base = [
+            "celestia-adapter-evaluator",
+            "sync-and-read",
+            "--namespace",
+            "myrollup00",
+            "--rpc-endpoint",
+            "http://localhost:26657",
+            "--from-height",
+            "123",
+        ];
+        let cli = Cli::parse_from(base.iter().chain(extra).copied());
+        let Commands::SyncAndRead(args) = cli.command else {
+            panic!("expected sync-and-read command");
+        };
+        args
+    }
+
+    #[test]
+    fn bulk_sync_is_off_by_default_with_relay_like_defaults() {
+        for bulk in [
+            submit_and_read_args(&[]).bulk_sync,
+            sync_and_read_args(&[]).bulk_sync,
+        ] {
+            assert!(!bulk.bulk_sync);
+            assert_eq!(bulk.bulk_size, 43);
+            assert_eq!(bulk.read_timeout_ms, 5_000);
+            assert_eq!(bulk.read_max_retries, 10);
+            assert_eq!(bulk.catch_up_every_secs, 600);
+            assert_eq!(bulk.catch_up_depth, 13);
+            assert_eq!(bulk.prefetch_capacity, None);
+        }
+    }
+
+    #[test]
+    fn bulk_sync_flags_parse_on_both_subcommands() {
+        let flags = [
+            "--bulk-sync",
+            "--bulk-size",
+            "18",
+            "--read-timeout-ms",
+            "2500",
+            "--read-max-retries",
+            "4",
+            "--prefetch-capacity",
+            "100",
+            "--catch-up-every-secs",
+            "60",
+            "--catch-up-depth",
+            "50",
+        ];
+        for bulk in [
+            submit_and_read_args(&flags).bulk_sync,
+            sync_and_read_args(&flags).bulk_sync,
+        ] {
+            assert!(bulk.bulk_sync);
+            assert_eq!(bulk.bulk_size, 18);
+            assert_eq!(bulk.read_timeout_ms, 2_500);
+            assert_eq!(bulk.read_max_retries, 4);
+            assert_eq!(bulk.prefetch_capacity, Some(100));
+            assert_eq!(bulk.catch_up_every_secs, 60);
+            assert_eq!(bulk.catch_up_depth, 50);
+        }
+    }
+
+    #[test]
+    fn bulk_sync_rejects_zero_bulk_size_and_zero_timeout() {
+        for flag in ["--bulk-size", "--read-timeout-ms", "--catch-up-depth"] {
+            let result = Cli::try_parse_from([
+                "celestia-adapter-evaluator",
+                "sync-and-read",
+                "--namespace",
+                "myrollup00",
+                "--rpc-endpoint",
+                "http://localhost:26657",
+                "--from-height",
+                "123",
+                flag,
+                "0",
+            ]);
+            assert!(result.is_err(), "{flag} 0 should be rejected");
+        }
+    }
+
+    #[test]
+    fn bulk_sync_config_uses_flags_and_derives_prefetch_capacity() {
+        let args = sync_and_read_args(&["--bulk-sync"]).bulk_sync;
+        let config = args.to_config(Some(7), FinishCondition::Forever);
+
+        assert_eq!(config.start_height, Some(7));
+        assert_eq!(config.bulk_size, 43);
+        assert_eq!(config.prefetch_capacity, 86);
+        assert_eq!(config.retry.timeout, Duration::from_millis(5_000));
+        assert_eq!(config.retry.max_retries, 10);
+        let catch_up = config.catch_up.expect("catch-up on by default");
+        assert_eq!(catch_up.every, Duration::from_secs(600));
+        assert_eq!(catch_up.depth, 13);
+    }
+
+    #[test]
+    fn bulk_sync_config_disables_catch_up_at_zero_seconds() {
+        let args = sync_and_read_args(&["--bulk-sync", "--catch-up-every-secs", "0"]).bulk_sync;
+        assert!(
+            args.to_config(None, FinishCondition::Forever)
+                .catch_up
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn api_request_timeout_rounds_read_timeout_up_to_whole_seconds() {
+        assert_eq!(api_request_timeout_secs(5_000).get(), 5);
+        assert_eq!(api_request_timeout_secs(5_001).get(), 6);
+        assert_eq!(api_request_timeout_secs(1).get(), 1);
     }
 }

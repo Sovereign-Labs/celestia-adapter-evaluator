@@ -153,6 +153,109 @@ impl Metric for RecentReadMeasurement {
     }
 }
 
+/// One attempt of a bulk-sync block read (`--bulk-sync`).
+///
+/// Line protocol:
+/// `evaluator_bulk_read_attempt,outcome=<success|timeout|error> response_time_us=..,height=..,attempt=..`
+///
+/// `attempt` counts from 1, so `attempt > 1` marks a retry on the same client.
+/// Count `outcome=timeout` to see reads that hit `--read-timeout-ms`.
+#[derive(Debug)]
+pub struct BulkReadAttemptMeasurement {
+    pub outcome: &'static str,
+    pub height: u64,
+    pub attempt: u32,
+    pub response_time_us: u128,
+}
+
+impl Metric for BulkReadAttemptMeasurement {
+    fn measurement_name(&self) -> &'static str {
+        "evaluator_bulk_read_attempt"
+    }
+
+    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+        let name = self.measurement_name();
+        let outcome = self.outcome;
+        let response_time_us = self.response_time_us;
+        let height = self.height;
+        let attempt = self.attempt;
+        write!(
+            buffer,
+            "{name},outcome={outcome} response_time_us={response_time_us},height={height},attempt={attempt}",
+        )
+    }
+}
+
+/// One processed bulk-sync block read, over all of its attempts.
+///
+/// Line protocol:
+/// `evaluator_bulk_read,is_success=<0|1> response_time_us=..,height=..,attempts=..,timeouts=..,blob_count=..`
+#[derive(Debug)]
+pub struct BulkReadMeasurement {
+    pub is_success: bool,
+    pub height: u64,
+    pub response_time_us: u128,
+    pub attempts: u32,
+    pub timeouts: u32,
+    pub blob_count: u64,
+}
+
+impl Metric for BulkReadMeasurement {
+    fn measurement_name(&self) -> &'static str {
+        "evaluator_bulk_read"
+    }
+
+    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+        let name = self.measurement_name();
+        let is_success = u8::from(self.is_success);
+        let response_time_us = self.response_time_us;
+        let height = self.height;
+        let attempts = self.attempts;
+        let timeouts = self.timeouts;
+        let blob_count = self.blob_count;
+        write!(
+            buffer,
+            "{name},is_success={is_success} response_time_us={response_time_us},height={height},attempts={attempts},timeouts={timeouts},blob_count={blob_count}",
+        )
+    }
+}
+
+/// One bulk-sync round: the blocks fetched concurrently, and how far behind
+/// the tip the reader was when the round started.
+///
+/// Line protocol:
+/// `evaluator_bulk_sync_round,catch_up=<0|1> blocks_behind_tip=..,head=..,start_height=..,round_size=..`
+///
+/// `catch_up=1` marks rounds after a scheduled rewind (`--catch-up-every-secs`)
+/// until the reader is back at the tip.
+#[derive(Debug)]
+pub struct BulkSyncRoundMeasurement {
+    pub catch_up: bool,
+    pub head: u64,
+    pub start_height: u64,
+    pub round_size: u64,
+    pub blocks_behind_tip: u64,
+}
+
+impl Metric for BulkSyncRoundMeasurement {
+    fn measurement_name(&self) -> &'static str {
+        "evaluator_bulk_sync_round"
+    }
+
+    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+        let name = self.measurement_name();
+        let catch_up = u8::from(self.catch_up);
+        let blocks_behind_tip = self.blocks_behind_tip;
+        let head = self.head;
+        let start_height = self.start_height;
+        let round_size = self.round_size;
+        write!(
+            buffer,
+            "{name},catch_up={catch_up} blocks_behind_tip={blocks_behind_tip},head={head},start_height={start_height},round_size={round_size}",
+        )
+    }
+}
+
 /// Submit a measurement to the global tracker. A no-op if the tracker was never
 /// initialized (metrics are lossy by design).
 pub fn emit<M: Metric + 'static>(measurement: M) {
@@ -201,6 +304,27 @@ mod tests {
             blob_count: 3,
         });
         emit(BuildInfoMeasurement { version: "v1.2.3" });
+        emit(BulkReadAttemptMeasurement {
+            outcome: "timeout",
+            height: 451235,
+            attempt: 2,
+            response_time_us: 5000123,
+        });
+        emit(BulkReadMeasurement {
+            is_success: true,
+            height: 451235,
+            response_time_us: 10600000,
+            attempts: 3,
+            timeouts: 2,
+            blob_count: 1,
+        });
+        emit(BulkSyncRoundMeasurement {
+            catch_up: true,
+            head: 451250,
+            start_height: 451238,
+            round_size: 13,
+            blocks_behind_tip: 13,
+        });
         let uptime = Tracker::new();
         uptime.start().finish(Outcome::Success);
         uptime.emit();
@@ -277,6 +401,24 @@ mod tests {
         assert!(
             build_info.starts_with("evaluator_build,version=v1.2.3 info=1i"),
             "unexpected build info line: {build_info}"
+        );
+        let expect_line = |prefix: &str| {
+            assert!(
+                lines.iter().any(|line| line.starts_with(prefix)),
+                "missing line starting with {prefix:?} in {lines:#?}"
+            );
+        };
+        expect_line(
+            "evaluator_bulk_read_attempt,outcome=timeout \
+             response_time_us=5000123,height=451235,attempt=2",
+        );
+        expect_line(
+            "evaluator_bulk_read,is_success=1 \
+             response_time_us=10600000,height=451235,attempts=3,timeouts=2,blob_count=1",
+        );
+        expect_line(
+            "evaluator_bulk_sync_round,catch_up=1 \
+             blocks_behind_tip=13,head=451250,start_height=451238,round_size=13",
         );
         assert!(lines.iter().any(|line| {
             line.starts_with("evaluator_submission,outcome=success outcomes_total=1i")
