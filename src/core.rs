@@ -13,6 +13,7 @@ use tendermint_rpc::HttpClient;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::bulk_sync::{BlockSource, BulkSyncConfig, run_bulk_sync_loop};
 use crate::consensus;
 use crate::metrics::{
     self, ConsensusReadMeasurement, DaArchivalReadMeasurement, RecentReadMeasurement,
@@ -27,6 +28,12 @@ pub enum ResultEvent {
     /// One archival `get_block_at` read on the DA (bridge) node. `Ok` carries the
     /// number of batch blobs read at that height.
     ArchivalRead(anyhow::Result<usize>),
+    /// Failed attempts behind one bulk-sync block read: `retries` attempts were
+    /// repeated, `timeouts` of the failed attempts hit `--read-timeout-ms`.
+    ReadRetries {
+        retries: u32,
+        timeouts: u32,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +49,10 @@ pub struct Stats {
     pub da_archival_reads_success: u64,
     pub da_archival_reads_error: u64,
     pub da_archival_blobs_read: u64,
+    /// Bulk-sync read attempts that were repeated after a failure.
+    pub read_retries: u64,
+    /// Bulk-sync read attempts that hit `--read-timeout-ms`.
+    pub read_timeouts: u64,
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the existing workload parameters unchanged.
@@ -302,6 +313,16 @@ pub async fn run_stats_collector(
                             da_archival_reads_error = stats.da_archival_reads_error,
                             "DA archival read failed");
                     }
+                    Some(ResultEvent::ReadRetries { retries, timeouts }) => {
+                        stats.read_retries += u64::from(retries);
+                        stats.read_timeouts += u64::from(timeouts);
+                        tracing::info!(
+                            retries,
+                            timeouts,
+                            read_retries = stats.read_retries,
+                            read_timeouts = stats.read_timeouts,
+                            "Bulk-sync block read needed retries");
+                    }
                     None => break,
                 }
             }
@@ -318,6 +339,8 @@ pub async fn run_stats_collector(
                     da_archival_reads_success = stats.da_archival_reads_success,
                     da_archival_reads_error = stats.da_archival_reads_error,
                     da_archival_blobs_read = stats.da_archival_blobs_read,
+                    read_retries = stats.read_retries,
+                    read_timeouts = stats.read_timeouts,
                     "Periodic stats report",
                 );
             }
@@ -388,6 +411,50 @@ pub async fn run_reading_loop(
     }
 }
 
+impl BlockSource for CelestiaService {
+    type Block = <CelestiaService as DaService>::FilteredBlock;
+
+    async fn head_height(&self) -> anyhow::Result<u64> {
+        let header = self
+            .get_head_block_header()
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(header.height())
+    }
+
+    async fn fetch_block(&self, height: u64) -> anyhow::Result<Self::Block> {
+        self.get_block_at(height)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+/// The `--bulk-sync` replacement for [`run_reading_loop`]: reads like a
+/// Sovereign SDK full node (see [`crate::bulk_sync`]) and verifies each block
+/// in height order on the same path as the sequential reader.
+pub async fn run_bulk_sync_reading_loop(
+    celestia_service: Arc<CelestiaService>,
+    config: BulkSyncConfig,
+    shutdown_controller: SecondaryShutdownController,
+    result_tx: mpsc::UnboundedSender<ResultEvent>,
+    verifier: CelestiaVerifier,
+) {
+    let verifier = Arc::new(verifier);
+    let service = celestia_service.clone();
+    run_bulk_sync_loop(
+        celestia_service,
+        config,
+        shutdown_controller,
+        result_tx,
+        move |_height, block| {
+            let service = service.clone();
+            let verifier = verifier.clone();
+            async move { verify_block(&service, &verifier, &block).await }
+        },
+    )
+    .await;
+}
+
 #[tracing::instrument(skip(celestia_service, verifier), level = "debug")]
 async fn read_block(
     celestia_service: &CelestiaService,
@@ -395,7 +462,17 @@ async fn read_block(
     verifier: &CelestiaVerifier,
 ) -> anyhow::Result<usize> {
     let block = celestia_service.get_block_at(height).await?;
-    let mut relevant_blobs = celestia_service.extract_relevant_blobs(&block);
+    verify_block(celestia_service, verifier, &block).await
+}
+
+/// Extract the rollup's blobs from a fetched block, build the extraction
+/// proofs, and verify them. Returns the number of batch blobs.
+async fn verify_block(
+    celestia_service: &CelestiaService,
+    verifier: &CelestiaVerifier,
+    block: &<CelestiaService as DaService>::FilteredBlock,
+) -> anyhow::Result<usize> {
+    let mut relevant_blobs = celestia_service.extract_relevant_blobs(block);
 
     for blob in relevant_blobs
         .batch_blobs
@@ -406,7 +483,7 @@ async fn read_block(
     }
 
     let relevant_proofs = celestia_service
-        .get_extraction_proof(&block, &relevant_blobs)
+        .get_extraction_proof(block, &relevant_blobs)
         .await;
 
     verifier.verify_relevant_tx_list(block.header(), &relevant_blobs, relevant_proofs)?;

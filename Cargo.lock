@@ -426,6 +426,7 @@ dependencies = [
  "celestia-client",
  "celestia-grpc",
  "clap",
+ "futures",
  "hex",
  "rand 0.8.6",
  "rusqlite",

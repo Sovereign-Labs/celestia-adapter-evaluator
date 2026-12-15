@@ -10,6 +10,7 @@ repository = "https://github.com/sovereign-labs/sovereign-sdk"
 
 [dependencies]
 anyhow = "1"
+futures = "0.3"
 celestia-client = "1"
 celestia-grpc = "1"
 rand = "0.8"
@@ -32,3 +33,7 @@ sov-celestia-adapter = { git = "https://github.com/Sovereign-Labs/sovereign-sdk.
 # (block_results reads) through the same Telegraf tracker the adapter initializes.
 sov-metrics = { git = "https://github.com/Sovereign-Labs/sovereign-sdk.git", rev = "7fac1c0692179126b44bfd61d15aa48f8ef074da", features = ["native"] }
 sov-shutdown = { git = "https://github.com/Sovereign-Labs/sovereign-sdk.git", rev = "7fac1c0692179126b44bfd61d15aa48f8ef074da" }
+
+[dev-dependencies]
+# Paused clock for the bulk-sync timeout / catch-up tests.
+tokio = { version = "1.48", features = ["full", "test-util"] }

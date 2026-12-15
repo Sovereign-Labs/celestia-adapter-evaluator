@@ -161,6 +161,57 @@ When caught up to the chain head the loop waits for new blocks via the sov-celes
 | `--until-height`      | no       | Stop after reading this height (inclusive). Mutually exclusive with `--run-for-seconds` |
 | `--run-for-seconds`   | no       | Wall-clock deadline in seconds. Mutually exclusive with `--until-height`       |
 
+### Bulk-sync mode (`--bulk-sync`)
+
+By default, both subcommands read one block at a time at the tip, so there is never more than one block read in flight. `--bulk-sync` (accepted by `submit-and-read` and `sync-and-read`) replaces that reader with one that reads like a Sovereign SDK full node (for example Relay) syncing through a DA proxy:
+
+- **Concurrent rounds.** Each round fetches up to `--bulk-size` blocks at the same time. Each block read is one `header.GetByHeight` and two `share.GetNamespaceData` requests, so a full round of 43 blocks sends up to 129 requests over the same client.
+- **In-order processing with a pre-fetch buffer.** Blocks are verified in height order, whatever order their requests complete in. Up to `--prefetch-capacity` fetched blocks wait in a buffer ahead of verification. This copies the semantics of the SDK's `FinalizedBlocksBulkFetcher` (`sov-stf-runner`).
+- **Per-request timeout, retries on the same client.** Each block-read attempt has `--read-timeout-ms`. The flag also sets the adapter's per-request client timeout (rounded up to whole seconds). A timed-out attempt is dropped, which cancels its HTTP/2 streams, and retried on the same client up to `--read-max-retries` times. If all retries fail, the block counts as a failed read and the next round starts again from that block.
+- **Scheduled catch-up.** Every `--catch-up-every-secs`, the reader moves back to `--catch-up-depth` blocks behind the tip and reads forward again, like a backup node that has just started.
+- When the reader is at the tip, it polls the head every second and reads new blocks as they appear.
+
+Reproduce a Relay backup catching up through a DA proxy:
+
+```bash
+cargo run --release -- sync-and-read \
+  --namespace "myrollup00" \
+  --rpc-endpoint "https://<da-proxy-host>" \
+  --rpc-token "<token>" \
+  --from-height 1234567 \
+  --bulk-sync \
+  --bulk-size 43 \
+  --read-timeout-ms 5000 \
+  --catch-up-every-secs 300 \
+  --catch-up-depth 13
+```
+
+#### Bulk-sync arguments
+
+| Argument                 | Default            | Description                                                                                       |
+|--------------------------|--------------------|---------------------------------------------------------------------------------------------------|
+| `--bulk-sync`            | off                | Use the bulk-sync reader instead of the sequential tip reader                                     |
+| `--bulk-size`            | 43                 | Blocks fetched concurrently per round (1..=1024)                                                  |
+| `--read-timeout-ms`      | 5000               | Timeout for one block-read attempt; also the adapter's per-request client timeout, rounded up to whole seconds |
+| `--read-max-retries`     | 10                 | Retries on the same client before a block read counts as failed                                   |
+| `--prefetch-capacity`    | 2 × `--bulk-size`  | Fetched blocks buffered ahead of verification (never less than `--bulk-size`)                     |
+| `--catch-up-every-secs`  | 600                | Seconds between catch-ups; `0` turns catch-up off                                                 |
+| `--catch-up-depth`       | 13                 | Blocks behind the tip, including the tip, to read again on each catch-up                          |
+
+The bulk-sync flags have no effect unless `--bulk-sync` is set.
+
+#### Bulk-sync metrics
+
+These go to Telegraf on the same path as the other evaluator metrics:
+
+| Measurement                   | Tags                                  | Fields                                                              |
+|-------------------------------|---------------------------------------|---------------------------------------------------------------------|
+| `evaluator_bulk_read_attempt` | `outcome` = `success`/`timeout`/`error` | `response_time_us`, `height`, `attempt` (counts from 1; `> 1` is a retry) |
+| `evaluator_bulk_read`         | `is_success` = `0`/`1`                | `response_time_us`, `height`, `attempts`, `timeouts`, `blob_count`  |
+| `evaluator_bulk_sync_round`   | `catch_up` = `0`/`1`                  | `blocks_behind_tip`, `head`, `start_height`, `round_size`           |
+
+The final report also prints the number of retries and timed-out attempts.
+
 ## Output
 
 The evaluator logs progress during execution and prints final statistics on exit.
@@ -174,6 +225,8 @@ The evaluator logs progress during execution and prints final statistics on exit
 `sync-and-read` reports:
 - Total running time
 - Blocks read (success / error) and blobs read
+
+With `--bulk-sync`, both also report bulk-sync read retries and timed-out attempts.
 
 ## Real-time metrics
 
